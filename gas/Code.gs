@@ -60,6 +60,16 @@ var DEFAULT_RULES = [
   ['ホテル', '旅行'], ['HOTEL', '旅行'], ['じゃらん', '旅行'], ['楽天トラベル', '旅行']
 ];
 
+// あとから足した初期ルール。すでにシートがある場合も、取り込み時に一度だけ末尾へ追加します。
+var RULES_VERSION = 2;
+var DEFAULT_RULES_V2 = [
+  ['ペイペイ', '振替'], ['PAYPAY', '振替'], // PayPay へのチャージ・PayPayカードの引き落とし
+  ['ヨキンキ', '振替'], // ATM での入金
+  ['エスビ-アイ', '振替'], // SBI 系（証券・暗号資産）への入出金
+  ['リソク', '臨時収入'], // 利息
+  ['ヤチン', '住居']
+];
+
 // メールの取り込み設定
 var MAIL_SOURCES = [
   {
@@ -99,6 +109,8 @@ function setup() {
   var rules = ensureSheet_(ss, SHEET_RULES, RULE_HEADERS);
   if (rules.getLastRow() < 2) {
     rules.getRange(2, 1, DEFAULT_RULES.length, 2).setValues(DEFAULT_RULES);
+    rules.getRange(rules.getLastRow() + 1, 1, DEFAULT_RULES_V2.length, 2).setValues(DEFAULT_RULES_V2);
+    PropertiesService.getScriptProperties().setProperty('RULES_VERSION', String(RULES_VERSION));
   }
   getCsvFolder_();
 
@@ -191,6 +203,7 @@ function importAll() {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) return { mail: 0, csv: 0, skipped: true };
   try {
+    upgradeRules_();
     var mail = importMail_();
     var csv = importCsv_();
     return { mail: mail, csv: csv };
@@ -323,8 +336,8 @@ function importCsv_() {
 var COL_KEYS = {
   date: ['ご利用日', '利用日', 'お取引日', '取引日', '取扱日', '年月日', '日付', '約定日'],
   desc: ['ご利用店名', '利用店名', 'ご利用先', '利用先', '加盟店', '店名', 'お取引内容', '取引内容', '摘要', '内容', '明細', '取引先'],
-  out: ['出金金額', '出金額', 'お引出し', '引出金額', '出金'],
-  in_: ['入金金額', '入金額', 'お預入れ', '預入金額', '入金'],
+  out: ['出金金額', '出金額', 'お引出', '引出金額', 'お支払い金額', '支払い金額', '出金'],
+  in_: ['入金金額', '入金額', 'お預入', '預入金額', 'お預かり金額', '預かり金額', '入金'],
   amount: ['ご利用金額', '利用金額', 'お支払金額', '支払金額', '取引金額', '金額']
 };
 
@@ -365,8 +378,16 @@ function parseCsvFile_(blob, source, rules, existing) {
     if (!date) continue;
     var desc = col.desc >= 0 ? String(row[col.desc] || '').trim() : '';
     var type, amount, fallback;
-    var outV = col.out >= 0 ? toNumber_(row[col.out]) : 0;
-    var inV = col.in_ >= 0 ? toNumber_(row[col.in_]) : 0;
+    var outRaw = col.out >= 0 ? String(row[col.out] || '').trim() : '';
+    var inRaw = col.in_ >= 0 ? String(row[col.in_] || '').trim() : '';
+    var outV = isNumeric_(outRaw) ? toNumber_(outRaw) : 0;
+    var inV = isNumeric_(inRaw) ? toNumber_(inRaw) : 0;
+    // 静岡銀行の CSV は「摘要」の列がなく、出金の行は 支払い金額・摘要、
+    // 入金の行は 摘要・預かり金額 の順に詰めて出力される。数字でない方を摘要として読む。
+    if (!desc && col.out >= 0 && col.in_ >= 0) {
+      if (outV && inRaw && !isNumeric_(inRaw)) desc = inRaw;
+      else if (inV && outRaw && !isNumeric_(outRaw)) desc = outRaw;
+    }
     if (outV || inV) {
       if (outV) { amount = outV; fallback = 'expense'; } else { amount = inV; fallback = 'income'; }
     } else if (col.amount >= 0) {
@@ -375,6 +396,7 @@ function parseCsvFile_(blob, source, rules, existing) {
     }
     if (!amount) continue;
 
+    desc = normalize_(desc); // 半角カナを全角にして読みやすく
     var key = [source, ymd_(date), desc, amount, fallback].join('|');
     seen[key] = (seen[key] || 0) + 1;
     var id = 'csv:' + md5_(key + '|' + seen[key]);
@@ -392,16 +414,27 @@ function parseCsvFile_(blob, source, rules, existing) {
 
 // ===== 分類 =====
 
+function upgradeRules_() {
+  var props = PropertiesService.getScriptProperties();
+  if (Number(props.getProperty('RULES_VERSION') || 1) >= RULES_VERSION) return;
+  var sh = ensureSheet_(SpreadsheetApp.getActive(), SHEET_RULES, RULE_HEADERS);
+  var have = {};
+  loadRules_().forEach(function (r) { have[r[0]] = true; });
+  var add = DEFAULT_RULES_V2.filter(function (r) { return !have[matchKey_(r[0])]; });
+  if (add.length) sh.getRange(sh.getLastRow() + 1, 1, add.length, 2).setValues(add);
+  props.setProperty('RULES_VERSION', String(RULES_VERSION));
+}
+
 function loadRules_() {
   var sh = SpreadsheetApp.getActive().getSheetByName(SHEET_RULES);
   if (!sh || sh.getLastRow() < 2) return [];
   return sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues()
     .filter(function (r) { return r[0] && r[1]; })
-    .map(function (r) { return [normalize_(String(r[0])).toUpperCase(), String(r[1])]; });
+    .map(function (r) { return [matchKey_(r[0]), String(r[1])]; });
 }
 
 function categorize_(desc, rules, fallback) {
-  var d = normalize_(String(desc || '')).toUpperCase();
+  var d = matchKey_(desc);
   for (var i = 0; i < rules.length; i++) {
     if (d.indexOf(rules[i][0]) >= 0) return rules[i][1];
   }
@@ -591,6 +624,21 @@ function addRule_(b) {
 /** 全角英数・記号を半角に（NFKC） */
 function normalize_(s) {
   return String(s).normalize('NFKC');
+}
+
+function isNumeric_(v) {
+  var t = normalize_(String(v || '')).replace(/[,円¥\s]/g, '');
+  return /^-?\d+(\.\d+)?$/.test(t);
+}
+
+/**
+ * 分類ルールの照合用に表記ゆれをそろえる。
+ * 銀行の明細は半角カナで小さい文字がなく（キュウヨ → キユウヨ）、長音が - になる（カード → カ-ド）ため。
+ */
+function matchKey_(s) {
+  return normalize_(String(s || '')).toUpperCase()
+    .replace(/[ー－−–—‐]/g, '-')
+    .replace(/[ァィゥェォッャュョヮ]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) + 1); });
 }
 
 function toNumber_(v) {
