@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="家計">
+<meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151515" media="(prefers-color-scheme: dark)">
+<title>家計</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="icon-btn" id="prevMonth" aria-label="前の月">‹</button>
+  <h1 id="monthLabel">家計</h1>
+  <button class="icon-btn" id="nextMonth" aria-label="次の月">›</button>
+</header>
+
+<main>
+  <!-- ホーム -->
+  <section class="view" id="view-home">
+    <div class="tiles">
+      <div class="tile"><div class="tile-label">収入</div><div class="tile-value" id="sumIncome">-</div></div>
+      <div class="tile"><div class="tile-label">支出</div><div class="tile-value" id="sumExpense">-</div></div>
+      <div class="tile wide"><div class="tile-label">収支</div><div class="tile-value big" id="sumNet">-</div>
+        <div class="tile-sub" id="sumNetSub"></div></div>
+    </div>
+
+    <div class="card">
+      <h2>カテゴリ別の支出</h2>
+      <div id="catBars" class="catbars"></div>
+    </div>
+
+    <div class="card">
+      <h2>月ごとの収入と支出</h2>
+      <div class="legend">
+        <span><i class="sw sw-income"></i>収入</span>
+        <span><i class="sw sw-expense"></i>支出</span>
+      </div>
+      <div class="chart-wrap" id="trendChart"></div>
+      <details class="table-view"><summary>表で見る</summary><div id="trendTable"></div></details>
+    </div>
+  </section>
+
+  <!-- 取引 -->
+  <section class="view" id="view-tx" hidden>
+    <div class="filterbar">
+      <select id="txFilter" aria-label="絞り込み"></select>
+    </div>
+    <div id="txList"></div>
+  </section>
+
+  <!-- 資産 -->
+  <section class="view" id="view-assets" hidden>
+    <div class="tiles">
+      <div class="tile wide"><div class="tile-label">資産合計</div><div class="tile-value big" id="assetTotal">-</div>
+        <div class="tile-sub" id="assetSub"></div></div>
+    </div>
+    <div class="card">
+      <h2>資産の推移</h2>
+      <div class="chart-wrap" id="assetChart"></div>
+      <details class="table-view"><summary>表で見る</summary><div id="assetTable"></div></details>
+    </div>
+    <div class="card">
+      <h2>口座ごと（最新）</h2>
+      <div id="assetList"></div>
+      <button class="btn" id="addBalanceBtn">＋ 残高を記録</button>
+    </div>
+  </section>
+
+  <!-- 設定 -->
+  <section class="view" id="view-settings" hidden>
+    <div class="card">
+      <h2>接続</h2>
+      <label class="field">API の URL（Apps Script のウェブアプリ URL）
+        <input id="apiUrl" type="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://script.google.com/macros/s/.../exec">
+      </label>
+      <label class="field">トークン
+        <input id="apiToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <button class="btn primary" id="saveSettings">保存して読み込む</button>
+      <p class="note">URL とトークンはこの端末の中だけに保存されます。</p>
+    </div>
+    <div class="card">
+      <h2>データ</h2>
+      <button class="btn" id="runImport">今すぐメールと CSV を取り込む</button>
+      <button class="btn" id="reload">再読み込み</button>
+      <p class="note" id="lastUpdated"></p>
+      <button class="btn danger" id="forget">この端末から接続情報を消す</button>
+    </div>
+  </section>
+</main>
+
+<button class="fab" id="fab" aria-label="取引を追加">＋</button>
+
+<nav class="tabbar">
+  <button data-view="home" class="active">ホーム</button>
+  <button data-view="tx">取引</button>
+  <button data-view="assets">資産</button>
+  <button data-view="settings">設定</button>
+</nav>
+
+<div class="tooltip" id="tooltip" hidden></div>
+<div class="toast" id="toast" hidden></div>
+
+<!-- 取引の編集 -->
+<dialog id="txDialog">
+  <form method="dialog" id="txForm">
+    <h3 id="txDialogTitle">取引</h3>
+    <div id="txInfo" class="txinfo"></div>
+    <div id="txNewFields">
+      <label class="field">日付<input type="date" name="date" required></label>
+      <label class="field">金額（円）<input type="number" name="amount" inputmode="numeric" min="1" required></label>
+      <label class="field">内容<input type="text" name="desc" maxlength="200"></label>
+    </div>
+    <label class="field">カテゴリ<select name="category" id="txCategory"></select></label>
+    <label class="check" id="ruleRow"><input type="checkbox" name="rule" checked> 同じ店は次から自動でこのカテゴリにする</label>
+    <div class="dialog-actions">
+      <button type="button" class="btn danger" id="txDelete">除外</button>
+      <span class="spacer"></span>
+      <button type="button" class="btn" value="cancel" id="txCancel">やめる</button>
+      <button type="submit" class="btn primary" value="ok">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 残高の記録 -->
+<dialog id="balDialog">
+  <form method="dialog" id="balForm">
+    <h3>残高を記録</h3>
+    <label class="field">日付<input type="date" name="date" required></label>
+    <label class="field">口座<input type="text" name="account" list="accountList" maxlength="50" required></label>
+    <datalist id="accountList"></datalist>
+    <label class="field">種類<select name="kind" id="balKind"></select></label>
+    <label class="field">残高・評価額（円）<input type="number" name="amount" inputmode="numeric" required></label>
+    <div class="dialog-actions">
+      <span class="spacer"></span>
+      <button type="button" class="btn" id="balCancel">やめる</button>
+      <button type="submit" class="btn primary">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
