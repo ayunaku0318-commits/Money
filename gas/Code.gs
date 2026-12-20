@@ -297,9 +297,37 @@ function parseRakutenCard_(body) {
 
 // ----- CSV -----
 
+var MONEY_FOLDER = 'Money';
+
+/**
+ * ドライブの整理: スプレッドシートを「Money」フォルダに入れ、
+ * CSV 置き場「家計CSV」もその中に置く。何度呼んでも同じ状態になる。
+ *   （スプレッドシートの元の親）/Money/ スプレッドシート
+ *                                     /家計CSV/取込済/
+ */
+function getMoneyFolder_() {
+  var file = DriveApp.getFileById(SpreadsheetApp.getActive().getId());
+  var parents = file.getParents();
+  var parent = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
+  if (parent.getName() === MONEY_FOLDER) return parent;
+  var it = parent.getFoldersByName(MONEY_FOLDER);
+  var money = it.hasNext() ? it.next() : parent.createFolder(MONEY_FOLDER);
+  file.moveTo(money);
+  return money;
+}
+
 function getCsvFolder_() {
-  var it = DriveApp.getFoldersByName(CSV_FOLDER);
-  var folder = it.hasNext() ? it.next() : DriveApp.createFolder(CSV_FOLDER);
+  var money = getMoneyFolder_();
+  var inMoney = money.getFoldersByName(CSV_FOLDER);
+  var folder;
+  if (inMoney.hasNext()) {
+    folder = inMoney.next();
+  } else {
+    // 以前はマイドライブ直下に作っていたので、あればそれを移す
+    var old = DriveApp.getFoldersByName(CSV_FOLDER);
+    folder = old.hasNext() ? old.next() : money.createFolder(CSV_FOLDER);
+    folder.moveTo(money);
+  }
   var d = folder.getFoldersByName(CSV_DONE_FOLDER);
   var done = d.hasNext() ? d.next() : folder.createFolder(CSV_DONE_FOLDER);
   return { folder: folder, done: done };
