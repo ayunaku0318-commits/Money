@@ -26,6 +26,9 @@ var INCOME_CATS = ['給与', '賞与', '臨時収入'];
 var TRANSFER_CATS = ['振替'];
 var BALANCE_KINDS = ['銀行', '証券', '暗号資産', '電子マネー', 'ポイント', 'その他'];
 
+// 画面（GitHub Pages）の URL
+var PAGES_URL = 'https://ayunaku0318-commits.github.io/Money/';
+
 var CSV_FOLDER = '家計CSV';
 var CSV_DONE_FOLDER = '取込済';
 
@@ -81,6 +84,7 @@ var MAIL_SOURCES = [
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('家計')
     .addItem('初期設定', 'setup')
+    .addItem('iPhone と接続（QRコード）', 'showConnectQr')
     .addItem('今すぐ取り込み（メール＋CSV）', 'importAll')
     .addItem('トークンを表示', 'showToken')
     .addItem('トークンを作り直す', 'resetToken')
@@ -107,18 +111,64 @@ function setup() {
   if (!exists) ScriptApp.newTrigger('importAll').timeBased().everyHours(1).create();
 
   importAll();
-  showToken();
+  alert_('初期設定が終わりました。次に「デプロイ > 新しいデプロイ」でウェブアプリとして公開し、' +
+    'そのあとメニューの「家計 > iPhone と接続（QRコード）」を開いてください。');
 }
 
 function showToken() {
   var token = PropertiesService.getScriptProperties().getProperty('API_TOKEN');
-  var msg = 'iPhone の画面で最初に入力するトークンです。他人に見せないでください。\n\n' + token;
+  var msg = '画面に接続するためのトークンです。他人に見せないでください。\n\n' + token;
   try { SpreadsheetApp.getUi().alert(msg); } catch (e) { Logger.log(msg); }
+}
+
+/**
+ * iPhone で読み取る QR コードを表示します。
+ * QR には画面の URL と、API の URL・トークンが入っています（# 以降なのでサーバーには送られません）。
+ */
+function showConnectQr() {
+  var ui = SpreadsheetApp.getUi();
+  var props = PropertiesService.getScriptProperties();
+  var token = props.getProperty('API_TOKEN');
+  if (!token) { ui.alert('先に「初期設定」を実行してください。'); return; }
+
+  var apiUrl = props.getProperty('WEBAPP_URL');
+  if (!apiUrl) {
+    var auto = ScriptApp.getService().getUrl() || '';
+    if (/\/exec$/.test(auto)) apiUrl = auto;
+  }
+  if (!apiUrl) {
+    var res = ui.prompt('ウェブアプリの URL',
+      'デプロイ時に表示された https://script.google.com/macros/s/…/exec の URL を貼り付けてください。', ui.ButtonSet.OK_CANCEL);
+    if (res.getSelectedButton() !== ui.Button.OK) return;
+    apiUrl = res.getResponseText().trim();
+  }
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(apiUrl)) {
+    ui.alert('URL の形が違います。https://script.google.com/macros/s/…/exec の形で入れてください。');
+    return;
+  }
+  props.setProperty('WEBAPP_URL', apiUrl);
+
+  var link = PAGES_URL + '#u=' + encodeURIComponent(apiUrl) + '&t=' + encodeURIComponent(token);
+  var html = HtmlService.createHtmlOutput(
+    '<div style="font-family:sans-serif;text-align:center">' +
+    '<p>iPhone のカメラでこの QR コードを読み取り、出てきたリンクを Safari で開いてください。</p>' +
+    '<div id="qr" style="display:inline-block;background:#fff;padding:8px"></div>' +
+    '<p style="font-size:12px;color:#666">接続できたら、Safari の共有ボタンから「ホーム画面に追加」を選びます。<br>' +
+    'この QR コードにはトークンが入っているので、人に見せないでください。</p>' +
+    '<script src="' + PAGES_URL + 'vendor/qrcode.js"></script>' +
+    '<script>var q=qrcode(0,"M");q.addData(' + JSON.stringify(link) + ');q.make();' +
+    'document.getElementById("qr").innerHTML=q.createSvgTag(5,4);</script></div>'
+  ).setWidth(380).setHeight(520);
+  ui.showModalDialog(html, 'iPhone と接続');
 }
 
 function resetToken() {
   PropertiesService.getScriptProperties().setProperty('API_TOKEN', newToken_());
-  showToken();
+  alert_('トークンを作り直しました。iPhone は「iPhone と接続（QRコード）」でつなぎ直してください。');
+}
+
+function alert_(msg) {
+  try { SpreadsheetApp.getUi().alert(msg); } catch (e) { Logger.log(msg); }
 }
 
 function newToken_() {
