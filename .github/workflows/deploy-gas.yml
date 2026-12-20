@@ -1,0 +1,62 @@
+# gas/ を main にマージしたら、Apps Script に反映して、ウェブアプリのデプロイを新しいバージョンに更新します。
+# 必要なシークレット（Settings > Secrets and variables > Actions）:
+#   CLASPRC_JSON       clasp login でできる ~/.clasprc.json の中身
+#   GAS_SCRIPT_ID      Apps Script のスクリプト ID
+#   GAS_DEPLOYMENT_ID  ウェブアプリのデプロイ ID（URL を変えずに更新するため）
+name: Apps Script にデプロイ
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'gas/**'
+      - '.github/workflows/deploy-gas.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-gas
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: clasp を入れる
+        run: npm install -g @google/clasp@3.4.1
+
+      - name: 認証情報とプロジェクト設定を書き出す
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+          GAS_SCRIPT_ID: ${{ secrets.GAS_SCRIPT_ID }}
+          GAS_DEPLOYMENT_ID: ${{ secrets.GAS_DEPLOYMENT_ID }}
+        run: |
+          for name in CLASPRC_JSON GAS_SCRIPT_ID GAS_DEPLOYMENT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::シークレット $name が登録されていません（README の「自動デプロイ」を参照）"
+              exit 1
+            fi
+          done
+          umask 077
+          printf '%s' "$CLASPRC_JSON" > "$HOME/.clasprc.json"
+          printf '{"scriptId":"%s","rootDir":"gas"}' "$GAS_SCRIPT_ID" > .clasp.json
+
+      - name: Apps Script にコードを送る
+        run: clasp push --force
+
+      - name: ウェブアプリのデプロイを更新（URL はそのまま）
+        env:
+          GAS_DEPLOYMENT_ID: ${{ secrets.GAS_DEPLOYMENT_ID }}
+        run: clasp redeploy "$GAS_DEPLOYMENT_ID" --description "GitHub ${GITHUB_SHA::7}"
+
+      - name: 認証情報を消す
+        if: always()
+        run: rm -f "$HOME/.clasprc.json" .clasp.json

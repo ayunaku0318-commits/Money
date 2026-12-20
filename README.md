@@ -76,4 +76,26 @@ Apps Script は持ち主の Gmail しか読めないため、ayuzaku0610 に届�
 
 ## コードを更新したとき
 
-`gas/Code.gs` を変えたら Apps Script に貼り直し、**デプロイ > デプロイを管理 > 編集（鉛筆）> バージョン: 新バージョン > デプロイ** で反映します（URL は変わりません）。画面（`docs/`）は main に入れば GitHub Pages に自動で反映されます。
+- 画面（`docs/`）は main に入れば GitHub Pages に自動で反映されます。
+- Apps Script（`gas/`）も、下の「自動デプロイ」を設定してあれば、main に入ると GitHub Actions が Apps Script に送り、ウェブアプリを新しいバージョンに更新します（URL は変わりません）。
+- 自動デプロイを使わない場合は、`gas/Code.gs` を Apps Script に貼り直し、**デプロイ > デプロイを管理 > 編集（鉛筆）> バージョン: 新バージョン > デプロイ** で反映します。
+
+## 自動デプロイ（GitHub Actions + clasp）
+
+`.github/workflows/deploy-gas.yml` が、`gas/` の変更を main にマージしたときに動きます。Actions タブから手動でも実行できます。
+
+最初に一度だけ、次の準備が要ります。
+
+1. ayunaku0318 でログインした状態で <https://script.google.com/home/usersettings> を開き、「Google Apps Script API」をオンにする
+2. PC で `npx @google/clasp@3.4.1 login` を実行し、ブラウザで ayunaku0318 を選んで許可する。ホームフォルダに `.clasprc.json` ができる
+3. スクリプト ID とデプロイ ID を調べる
+   - スクリプト ID: Apps Script の「プロジェクトの設定」にある ID（`npx @google/clasp@3.4.1 list` でも出ます）
+   - デプロイ ID: 「デプロイ > デプロイを管理」で、ウェブアプリのデプロイの ID（`AKfy…` で始まり、ウェブアプリの URL の `/s/` と `/exec` の間と同じ）
+4. GitHub のリポジトリの **Settings > Secrets and variables > Actions > New repository secret** で、次の 3 つを登録する
+   - `CLASPRC_JSON`: `.clasprc.json` の中身をそのまま
+   - `GAS_SCRIPT_ID`: スクリプト ID
+   - `GAS_DEPLOYMENT_ID`: デプロイ ID
+
+`.clasprc.json` は Google アカウントの合鍵にあたるので、シークレット以外の場所（リポジトリやチャット）には貼らないでください。シークレットは外部からの PR では読めない仕組みです。
+
+自動デプロイを使うと、Apps Script 側のコードは毎回 GitHub の内容で上書きされます。Apps Script のエディタで直接直した分は消えるので、変更は GitHub 側で行ってください。
