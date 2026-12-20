@@ -472,8 +472,30 @@ function switchView(v) {
   window.scrollTo(0, 0);
 }
 
+// QR コードのリンク（#u=...&t=...）から接続情報を受け取る
+function takeSetupFromHash() {
+  if (!location.hash.includes('t=')) return false;
+  const p = new URLSearchParams(location.hash.slice(1));
+  const url = p.get('u') || '', token = p.get('t') || '';
+  history.replaceState(null, '', location.pathname + location.search);
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url) || !token) {
+    toast('リンクの形が違います。もう一度 QR コードを読み取ってください', 4000);
+    return false;
+  }
+  localStorage.setItem(LS.api, url);
+  localStorage.setItem(LS.token, token);
+  localStorage.removeItem(LS.cache);
+  toast('接続しました');
+  return true;
+}
+
 // ===== 起動 =====
 function init() {
+  takeSetupFromHash();
+  // 手入力の途中でほかのアプリに切り替えても消えないよう、入力のたびに保存
+  $('apiUrl').addEventListener('input', (e) => localStorage.setItem(LS.api, e.target.value.trim()));
+  $('apiToken').addEventListener('input', (e) => localStorage.setItem(LS.token, e.target.value.trim()));
+
   document.querySelectorAll('.tabbar button').forEach((b) => b.addEventListener('click', () => switchView(b.dataset.view)));
   $('prevMonth').addEventListener('click', () => { state.month = shiftMonth(state.month, -1); render(); });
   $('nextMonth').addEventListener('click', () => { state.month = shiftMonth(state.month, 1); render(); });
