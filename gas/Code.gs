@@ -15,6 +15,18 @@
 var SHEET_TX = '取引';
 var SHEET_BAL = '残高';
 var SHEET_RULES = '分類ルール';
+var SHEET_HOLD = '保有数量';
+var HOLD_HEADERS = ['銘柄', '数量', '口座', '種類', '価格ID', '単価（円）', '評価額（円）', '価格の更新日時'];
+
+// 暗号資産の銘柄 → CoinGecko の ID（足りない銘柄は「保有数量」シートの「価格ID」に直接書けます）
+var COINGECKO_IDS = {
+  BTC: 'bitcoin', ETH: 'ethereum', XRP: 'ripple', SOL: 'solana', ADA: 'cardano',
+  XDC: 'xdce-crowd-sale', DOGE: 'dogecoin', DOT: 'polkadot', LTC: 'litecoin',
+  BCH: 'bitcoin-cash', LINK: 'chainlink', AVAX: 'avalanche-2', XLM: 'stellar',
+  ATOM: 'cosmos', SHIB: 'shiba-inu', TRX: 'tron', XTZ: 'tezos', APT: 'aptos',
+  SUI: 'sui', HBAR: 'hedera-hashgraph', POL: 'polygon-ecosystem-token', ETC: 'ethereum-classic',
+  OAS: 'oasys', NEAR: 'near', ARB: 'arbitrum', OP: 'optimism'
+};
 
 var TX_HEADERS = ['ID', '日付', '種別', 'カテゴリ', '金額', '内容', '支払い手段', '取り込み元', 'メモ'];
 var BAL_HEADERS = ['日付', '口座', '種類', '金額', 'メモ'];
@@ -207,7 +219,8 @@ function importAll() {
     upgradeRules_();
     var mail = importMail_();
     var csv = importCsv_();
-    return { mail: mail, csv: csv };
+    var hold = updateHoldings_();
+    return { mail: mail, csv: csv, holdings: hold };
   } finally {
     lock.releaseLock();
   }
@@ -348,6 +361,15 @@ function importCsv_() {
     var file = files.next();
     if (!/\.csv$/i.test(file.getName())) continue;
     var source = file.getName().replace(/\.csv$/i, '').split('_')[0];
+    if (source === '保有') {
+      try {
+        total += importHoldingsCsv_(file.getBlob());
+        file.moveTo(f.done);
+      } catch (e) {
+        Logger.log('保有 CSV 取り込み失敗 ' + file.getName() + ': ' + e);
+      }
+      continue;
+    }
     if (source === '残高') {
       try {
         total += importBalanceCsv_(file.getBlob());
@@ -390,6 +412,99 @@ function importBalanceCsv_(blob) {
   }
   if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, BAL_HEADERS.length).setValues(rows);
   return rows.length;
+}
+
+// ===== 保有数量 × 時価 =====
+
+/**
+ * 「保有_….csv」で保有数量を登録します（列: 銘柄, 数量, 口座, 種類。1 行目は見出し）。
+ * 同じ口座の行はファイルの内容で置き換えます。
+ */
+function importHoldingsCsv_(blob) {
+  var data = Utilities.parseCsv(blob.getDataAsString('UTF-8').replace(/^\uFEFF/, ''));
+  var incoming = [];
+  for (var i = 1; i < data.length; i++) {
+    var r = data[i];
+    var sym = String(r[0] || '').trim().toUpperCase();
+    if (!sym || !isNumeric_(r[1])) continue;
+    var account = String(r[2] || '暗号資産').trim();
+    var kind = BALANCE_KINDS.indexOf(String(r[3] || '').trim()) >= 0 ? String(r[3]).trim() : '暗号資産';
+    incoming.push([sym, toNumber_(r[1]), account, kind, COINGECKO_IDS[sym] || '', '', '', '']);
+  }
+  if (!incoming.length) return 0;
+  var accounts = {};
+  incoming.forEach(function (r) { accounts[r[2]] = true; });
+  var sh = ensureSheet_(SpreadsheetApp.getActive(), SHEET_HOLD, HOLD_HEADERS);
+  var keep = [];
+  if (sh.getLastRow() >= 2) {
+    keep = sh.getRange(2, 1, sh.getLastRow() - 1, HOLD_HEADERS.length).getValues()
+      .filter(function (r) { return r[0] && !accounts[r[2]]; });
+    sh.getRange(2, 1, sh.getLastRow() - 1, HOLD_HEADERS.length).clearContent();
+  }
+  var rows = keep.concat(incoming);
+  sh.getRange(2, 1, rows.length, HOLD_HEADERS.length).setValues(rows);
+  return incoming.length;
+}
+
+/**
+ * 保有数量に最新の円建て価格を掛けて評価額を出し、口座ごとの合計を
+ * 「残高」シートに今日の日付で記録します（同じ日の行は上書き）。
+ */
+function updateHoldings_() {
+  var ss = SpreadsheetApp.getActive();
+  var sh = ss.getSheetByName(SHEET_HOLD);
+  if (!sh || sh.getLastRow() < 2) return 0;
+  var range = sh.getRange(2, 1, sh.getLastRow() - 1, HOLD_HEADERS.length);
+  var rows = range.getValues();
+
+  var ids = {};
+  rows.forEach(function (r) {
+    if (!r[4] && COINGECKO_IDS[String(r[0]).toUpperCase()]) r[4] = COINGECKO_IDS[String(r[0]).toUpperCase()];
+    if (r[4]) ids[r[4]] = true;
+  });
+  var idList = Object.keys(ids);
+  if (!idList.length) return 0;
+
+  var prices;
+  try {
+    var res = UrlFetchApp.fetch('https://api.coingecko.com/api/v3/simple/price?vs_currencies=jpy&ids=' +
+      encodeURIComponent(idList.join(',')), { muteHttpExceptions: true, headers: { accept: 'application/json' } });
+    if (res.getResponseCode() !== 200) throw new Error('HTTP ' + res.getResponseCode());
+    prices = JSON.parse(res.getContentText());
+  } catch (e) {
+    Logger.log('価格の取得に失敗（前回の価格を使います）: ' + e);
+    prices = {};
+  }
+
+  var now = new Date();
+  var totals = {};
+  rows.forEach(function (r) {
+    var p = prices[r[4]] && prices[r[4]].jpy;
+    if (p) { r[5] = p; r[7] = now; }
+    var price = Number(r[5]) || 0;
+    r[6] = Math.round(Number(r[1]) * price);
+    if (!totals[r[2]]) totals[r[2]] = { kind: r[3], amount: 0, memo: [] };
+    totals[r[2]].amount += r[6];
+    totals[r[2]].memo.push(r[0] + ' ' + r[1] + '（' + r[6].toLocaleString() + '円）');
+  });
+  range.setValues(rows);
+
+  var bsh = ensureSheet_(ss, SHEET_BAL, BAL_HEADERS);
+  var today = ymd_(now);
+  var existing = bsh.getLastRow() >= 2 ? bsh.getRange(2, 1, bsh.getLastRow() - 1, 2).getValues() : [];
+  Object.keys(totals).forEach(function (account) {
+    var t = totals[account];
+    var row = [toDate_(today), account, t.kind, t.amount, '自動: ' + t.memo.join(', ')];
+    for (var i = existing.length - 1; i >= 0; i--) {
+      var d = existing[i][0] instanceof Date ? ymd_(existing[i][0]) : String(existing[i][0]);
+      if (d === today && existing[i][1] === account) {
+        bsh.getRange(i + 2, 1, 1, BAL_HEADERS.length).setValues([row]);
+        return;
+      }
+    }
+    bsh.appendRow(row);
+  });
+  return Object.keys(totals).length;
 }
 
 var COL_KEYS = {
