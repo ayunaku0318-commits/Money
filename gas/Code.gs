@@ -348,6 +348,15 @@ function importCsv_() {
     var file = files.next();
     if (!/\.csv$/i.test(file.getName())) continue;
     var source = file.getName().replace(/\.csv$/i, '').split('_')[0];
+    if (source === '残高') {
+      try {
+        total += importBalanceCsv_(file.getBlob());
+        file.moveTo(f.done);
+      } catch (e) {
+        Logger.log('残高 CSV 取り込み失敗 ' + file.getName() + ': ' + e);
+      }
+      continue;
+    }
     var rows;
     try {
       rows = parseCsvFile_(file.getBlob(), source, rules, existing);
@@ -360,6 +369,27 @@ function importCsv_() {
     file.moveTo(f.done);
   }
   return total;
+}
+
+/**
+ * 「残高_….csv」は取引ではなく残高の記録として読みます。
+ * 列: 日付, 口座, 種類, 金額, メモ（1 行目は見出し）
+ */
+function importBalanceCsv_(blob) {
+  var text = blob.getDataAsString('UTF-8').replace(/^\uFEFF/, '');
+  var data = Utilities.parseCsv(text);
+  var sh = ensureSheet_(SpreadsheetApp.getActive(), SHEET_BAL, BAL_HEADERS);
+  var rows = [];
+  for (var i = 1; i < data.length; i++) {
+    var r = data[i];
+    var d = toDate_(r[0]);
+    var amount = toNumber_(r[3]);
+    if (!d || !r[1] || !isNumeric_(r[3])) continue;
+    var kind = BALANCE_KINDS.indexOf(String(r[2]).trim()) >= 0 ? String(r[2]).trim() : 'その他';
+    rows.push([d, String(r[1]).trim().slice(0, 50), kind, amount, String(r[4] || '').slice(0, 500)]);
+  }
+  if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, BAL_HEADERS.length).setValues(rows);
+  return rows.length;
 }
 
 var COL_KEYS = {
