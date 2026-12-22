@@ -64,9 +64,53 @@ async function load(showToast) {
     localStorage.setItem(LS.cache, JSON.stringify(data));
     render();
     if (showToast) toast('更新しました');
+    refreshCrypto();
   } catch (e) {
     toast(e.message || '読み込みに失敗しました', 4000);
   }
+}
+
+// ===== 暗号資産：保有数量 × 時価 =====
+// 価格は画面側で CoinGecko から取得し、その日の評価額を残高に記録する（1時間に1回まで）。
+async function refreshCrypto() {
+  const holdings = state.data?.holdings || [];
+  if (!holdings.length) return;
+  const ids = [...new Set(holdings.map((h) => h.priceId).filter(Boolean))];
+  if (!ids.length) return;
+  let prices;
+  try {
+    const res = await fetch('https://api.coingecko.com/api/v3/simple/price?vs_currencies=jpy&ids=' + encodeURIComponent(ids.join(',')));
+    if (!res.ok) return;
+    prices = await res.json();
+  } catch (e) { return; }
+
+  const d = today();
+  const totals = {};
+  state.crypto = [];
+  for (const h of holdings) {
+    const p = prices[h.priceId]?.jpy;
+    if (!p) continue;
+    const v = Math.round(h.qty * p);
+    state.crypto.push({ ...h, price: p, value: v });
+    const t = (totals[h.account] ??= { kind: h.kind, amount: 0, memo: [] });
+    t.amount += v;
+    t.memo.push(`${h.symbol} ${h.qty}（${v.toLocaleString('ja-JP')}円）`);
+  }
+  for (const [account, t] of Object.entries(totals)) {
+    const bal = state.data.balances;
+    const entry = { date: d, account, kind: t.kind, amount: t.amount };
+    const i = bal.findIndex((b) => b.date === d && b.account === account);
+    if (i >= 0) bal[i] = entry; else bal.push(entry);
+    const key = 'kakeibo.balpost.' + account;
+    const last = Number(localStorage.getItem(key) || 0);
+    if (Date.now() - last > 3600 * 1000) {
+      try {
+        await apiPost({ action: 'upsertBalance', date: d, account, kind: t.kind, amount: t.amount, memo: '自動: ' + t.memo.join(', ') });
+        localStorage.setItem(key, String(Date.now()));
+      } catch (e) { /* 次回また試す */ }
+    }
+  }
+  render();
 }
 
 // ===== 集計 =====
@@ -388,6 +432,11 @@ function renderAssets() {
     <div class="assetrow"><div>${esc(b.account)}<div class="sub">${esc(b.kind)} ・ ${esc(b.date)}時点</div></div>
     <div class="v">${yen(b.amount)}</div></div>`).join('') : '<div class="empty">まだ記録がありません</div>';
   $('accountList').innerHTML = latest.map((b) => `<option value="${esc(b.account)}">`).join('');
+  const cr = (state.crypto || []).slice().sort((a, b) => b.value - a.value);
+  $('cryptoCard').hidden = !cr.length;
+  $('cryptoList').innerHTML = cr.map((c) => `
+    <div class="assetrow"><div>${esc(c.symbol)}<div class="sub">${esc(String(c.qty))} ・ 1${esc(c.symbol)} = ${yen(c.price)}</div></div>
+    <div class="v">${yen(c.value)}</div></div>`).join('');
 
   const wrap = $('assetChart');
   if (months.length < 2) {

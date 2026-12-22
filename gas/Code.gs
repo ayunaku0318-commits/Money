@@ -15,6 +15,18 @@
 var SHEET_TX = '取引';
 var SHEET_BAL = '残高';
 var SHEET_RULES = '分類ルール';
+var SHEET_HOLD = '保有数量';
+var HOLD_HEADERS = ['銘柄', '数量', '口座', '種類', '価格ID', '単価（円）', '評価額（円）', '価格の更新日時'];
+
+// 暗号資産の銘柄 → CoinGecko の ID（足りない銘柄は「保有数量」シートの「価格ID」に直接書けます）
+var COINGECKO_IDS = {
+  BTC: 'bitcoin', ETH: 'ethereum', XRP: 'ripple', SOL: 'solana', ADA: 'cardano',
+  XDC: 'xdce-crowd-sale', DOGE: 'dogecoin', DOT: 'polkadot', LTC: 'litecoin',
+  BCH: 'bitcoin-cash', LINK: 'chainlink', AVAX: 'avalanche-2', XLM: 'stellar',
+  ATOM: 'cosmos', SHIB: 'shiba-inu', TRX: 'tron', XTZ: 'tezos', APT: 'aptos',
+  SUI: 'sui', HBAR: 'hedera-hashgraph', POL: 'polygon-ecosystem-token', ETC: 'ethereum-classic',
+  OAS: 'oasys', NEAR: 'near', ARB: 'arbitrum', OP: 'optimism'
+};
 
 var TX_HEADERS = ['ID', '日付', '種別', 'カテゴリ', '金額', '内容', '支払い手段', '取り込み元', 'メモ'];
 var BAL_HEADERS = ['日付', '口座', '種類', '金額', 'メモ'];
@@ -348,6 +360,24 @@ function importCsv_() {
     var file = files.next();
     if (!/\.csv$/i.test(file.getName())) continue;
     var source = file.getName().replace(/\.csv$/i, '').split('_')[0];
+    if (source === '保有') {
+      try {
+        total += importHoldingsCsv_(file.getBlob());
+        file.moveTo(f.done);
+      } catch (e) {
+        Logger.log('保有 CSV 取り込み失敗 ' + file.getName() + ': ' + e);
+      }
+      continue;
+    }
+    if (source === '残高') {
+      try {
+        total += importBalanceCsv_(file.getBlob());
+        file.moveTo(f.done);
+      } catch (e) {
+        Logger.log('残高 CSV 取り込み失敗 ' + file.getName() + ': ' + e);
+      }
+      continue;
+    }
     var rows;
     try {
       rows = parseCsvFile_(file.getBlob(), source, rules, existing);
@@ -360,6 +390,95 @@ function importCsv_() {
     file.moveTo(f.done);
   }
   return total;
+}
+
+/**
+ * 「残高_….csv」は取引ではなく残高の記録として読みます。
+ * 列: 日付, 口座, 種類, 金額, メモ（1 行目は見出し）
+ */
+function importBalanceCsv_(blob) {
+  var text = blob.getDataAsString('UTF-8').replace(/^\uFEFF/, '');
+  var data = Utilities.parseCsv(text);
+  var sh = ensureSheet_(SpreadsheetApp.getActive(), SHEET_BAL, BAL_HEADERS);
+  var rows = [];
+  for (var i = 1; i < data.length; i++) {
+    var r = data[i];
+    var d = toDate_(r[0]);
+    var amount = toNumber_(r[3]);
+    if (!d || !r[1] || !isNumeric_(r[3])) continue;
+    var kind = BALANCE_KINDS.indexOf(String(r[2]).trim()) >= 0 ? String(r[2]).trim() : 'その他';
+    rows.push([d, String(r[1]).trim().slice(0, 50), kind, amount, String(r[4] || '').slice(0, 500)]);
+  }
+  if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, BAL_HEADERS.length).setValues(rows);
+  return rows.length;
+}
+
+// ===== 保有数量 × 時価 =====
+
+/**
+ * 「保有_….csv」で保有数量を登録します（列: 銘柄, 数量, 口座, 種類。1 行目は見出し）。
+ * 同じ口座の行はファイルの内容で置き換えます。
+ */
+function importHoldingsCsv_(blob) {
+  var data = Utilities.parseCsv(blob.getDataAsString('UTF-8').replace(/^\uFEFF/, ''));
+  var incoming = [];
+  for (var i = 1; i < data.length; i++) {
+    var r = data[i];
+    var sym = String(r[0] || '').trim().toUpperCase();
+    if (!sym || !isNumeric_(r[1])) continue;
+    var account = String(r[2] || '暗号資産').trim();
+    var kind = BALANCE_KINDS.indexOf(String(r[3] || '').trim()) >= 0 ? String(r[3]).trim() : '暗号資産';
+    incoming.push([sym, toNumber_(r[1]), account, kind, COINGECKO_IDS[sym] || '', '', '', '']);
+  }
+  if (!incoming.length) return 0;
+  var accounts = {};
+  incoming.forEach(function (r) { accounts[r[2]] = true; });
+  var sh = ensureSheet_(SpreadsheetApp.getActive(), SHEET_HOLD, HOLD_HEADERS);
+  var keep = [];
+  if (sh.getLastRow() >= 2) {
+    keep = sh.getRange(2, 1, sh.getLastRow() - 1, HOLD_HEADERS.length).getValues()
+      .filter(function (r) { return r[0] && !accounts[r[2]]; });
+    sh.getRange(2, 1, sh.getLastRow() - 1, HOLD_HEADERS.length).clearContent();
+  }
+  var rows = keep.concat(incoming);
+  sh.getRange(2, 1, rows.length, HOLD_HEADERS.length).setValues(rows);
+  return incoming.length;
+}
+
+/** 保有数量（画面側で時価を掛けて評価額を出す） */
+function getHoldings_() {
+  var sh = SpreadsheetApp.getActive().getSheetByName(SHEET_HOLD);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues()
+    .filter(function (r) { return r[0] && Number(r[1]); })
+    .map(function (r) {
+      var sym = String(r[0]).toUpperCase();
+      return { symbol: sym, qty: Number(r[1]), account: String(r[2]), kind: String(r[3] || '暗号資産'),
+        priceId: String(r[4] || COINGECKO_IDS[sym] || '') };
+    });
+}
+
+/** 残高を記録。同じ日付・同じ口座の行があれば上書き */
+function upsertBalance_(b) {
+  var d = toDate_(b.date);
+  var amount = Number(b.amount);
+  if (!d || !b.account || isNaN(amount)) return { ok: false, error: '日付・口座・金額を入れてください' };
+  var kind = BALANCE_KINDS.indexOf(b.kind) >= 0 ? b.kind : 'その他';
+  var row = [d, String(b.account).slice(0, 50), kind, Math.round(amount), String(b.memo || '').slice(0, 500)];
+  var sh = ensureSheet_(SpreadsheetApp.getActive(), SHEET_BAL, BAL_HEADERS);
+  var day = ymd_(d);
+  if (sh.getLastRow() >= 2) {
+    var ex = sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues();
+    for (var i = ex.length - 1; i >= 0; i--) {
+      var ed = ex[i][0] instanceof Date ? ymd_(ex[i][0]) : String(ex[i][0]);
+      if (ed === day && ex[i][1] === row[1]) {
+        sh.getRange(i + 2, 1, 1, BAL_HEADERS.length).setValues([row]);
+        return { ok: true, updated: true };
+      }
+    }
+  }
+  sh.appendRow(row);
+  return { ok: true };
 }
 
 var COL_KEYS = {
@@ -533,6 +652,7 @@ function doPost(e) {
       case 'addTx': return json_(addTx_(body));
       case 'deleteTx': return json_(deleteTx_(body));
       case 'addBalance': return json_(addBalance_(body));
+      case 'upsertBalance': return json_(upsertBalance_(body));
       case 'addRule': return json_(addRule_(body));
       default: return json_({ ok: false, error: 'unknown action' });
     }
@@ -591,7 +711,8 @@ function getData_(months) {
     categories: { expense: EXPENSE_CATS, income: INCOME_CATS, transfer: TRANSFER_CATS },
     balanceKinds: BALANCE_KINDS,
     transactions: tx,
-    balances: balances
+    balances: balances,
+    holdings: getHoldings_()
   };
 }
 
