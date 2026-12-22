@@ -219,8 +219,7 @@ function importAll() {
     upgradeRules_();
     var mail = importMail_();
     var csv = importCsv_();
-    var hold = updateHoldings_();
-    return { mail: mail, csv: csv, holdings: hold };
+    return { mail: mail, csv: csv };
   } finally {
     lock.releaseLock();
   }
@@ -446,65 +445,40 @@ function importHoldingsCsv_(blob) {
   return incoming.length;
 }
 
-/**
- * 保有数量に最新の円建て価格を掛けて評価額を出し、口座ごとの合計を
- * 「残高」シートに今日の日付で記録します（同じ日の行は上書き）。
- */
-function updateHoldings_() {
-  var ss = SpreadsheetApp.getActive();
-  var sh = ss.getSheetByName(SHEET_HOLD);
-  if (!sh || sh.getLastRow() < 2) return 0;
-  var range = sh.getRange(2, 1, sh.getLastRow() - 1, HOLD_HEADERS.length);
-  var rows = range.getValues();
+/** 保有数量（画面側で時価を掛けて評価額を出す） */
+function getHoldings_() {
+  var sh = SpreadsheetApp.getActive().getSheetByName(SHEET_HOLD);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues()
+    .filter(function (r) { return r[0] && Number(r[1]); })
+    .map(function (r) {
+      var sym = String(r[0]).toUpperCase();
+      return { symbol: sym, qty: Number(r[1]), account: String(r[2]), kind: String(r[3] || '暗号資産'),
+        priceId: String(r[4] || COINGECKO_IDS[sym] || '') };
+    });
+}
 
-  var ids = {};
-  rows.forEach(function (r) {
-    if (!r[4] && COINGECKO_IDS[String(r[0]).toUpperCase()]) r[4] = COINGECKO_IDS[String(r[0]).toUpperCase()];
-    if (r[4]) ids[r[4]] = true;
-  });
-  var idList = Object.keys(ids);
-  if (!idList.length) return 0;
-
-  var prices;
-  try {
-    var res = UrlFetchApp.fetch('https://api.coingecko.com/api/v3/simple/price?vs_currencies=jpy&ids=' +
-      encodeURIComponent(idList.join(',')), { muteHttpExceptions: true, headers: { accept: 'application/json' } });
-    if (res.getResponseCode() !== 200) throw new Error('HTTP ' + res.getResponseCode());
-    prices = JSON.parse(res.getContentText());
-  } catch (e) {
-    Logger.log('価格の取得に失敗（前回の価格を使います）: ' + e);
-    prices = {};
-  }
-
-  var now = new Date();
-  var totals = {};
-  rows.forEach(function (r) {
-    var p = prices[r[4]] && prices[r[4]].jpy;
-    if (p) { r[5] = p; r[7] = now; }
-    var price = Number(r[5]) || 0;
-    r[6] = Math.round(Number(r[1]) * price);
-    if (!totals[r[2]]) totals[r[2]] = { kind: r[3], amount: 0, memo: [] };
-    totals[r[2]].amount += r[6];
-    totals[r[2]].memo.push(r[0] + ' ' + r[1] + '（' + r[6].toLocaleString() + '円）');
-  });
-  range.setValues(rows);
-
-  var bsh = ensureSheet_(ss, SHEET_BAL, BAL_HEADERS);
-  var today = ymd_(now);
-  var existing = bsh.getLastRow() >= 2 ? bsh.getRange(2, 1, bsh.getLastRow() - 1, 2).getValues() : [];
-  Object.keys(totals).forEach(function (account) {
-    var t = totals[account];
-    var row = [toDate_(today), account, t.kind, t.amount, '自動: ' + t.memo.join(', ')];
-    for (var i = existing.length - 1; i >= 0; i--) {
-      var d = existing[i][0] instanceof Date ? ymd_(existing[i][0]) : String(existing[i][0]);
-      if (d === today && existing[i][1] === account) {
-        bsh.getRange(i + 2, 1, 1, BAL_HEADERS.length).setValues([row]);
-        return;
+/** 残高を記録。同じ日付・同じ口座の行があれば上書き */
+function upsertBalance_(b) {
+  var d = toDate_(b.date);
+  var amount = Number(b.amount);
+  if (!d || !b.account || isNaN(amount)) return { ok: false, error: '日付・口座・金額を入れてください' };
+  var kind = BALANCE_KINDS.indexOf(b.kind) >= 0 ? b.kind : 'その他';
+  var row = [d, String(b.account).slice(0, 50), kind, Math.round(amount), String(b.memo || '').slice(0, 500)];
+  var sh = ensureSheet_(SpreadsheetApp.getActive(), SHEET_BAL, BAL_HEADERS);
+  var day = ymd_(d);
+  if (sh.getLastRow() >= 2) {
+    var ex = sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues();
+    for (var i = ex.length - 1; i >= 0; i--) {
+      var ed = ex[i][0] instanceof Date ? ymd_(ex[i][0]) : String(ex[i][0]);
+      if (ed === day && ex[i][1] === row[1]) {
+        sh.getRange(i + 2, 1, 1, BAL_HEADERS.length).setValues([row]);
+        return { ok: true, updated: true };
       }
     }
-    bsh.appendRow(row);
-  });
-  return Object.keys(totals).length;
+  }
+  sh.appendRow(row);
+  return { ok: true };
 }
 
 var COL_KEYS = {
@@ -678,6 +652,7 @@ function doPost(e) {
       case 'addTx': return json_(addTx_(body));
       case 'deleteTx': return json_(deleteTx_(body));
       case 'addBalance': return json_(addBalance_(body));
+      case 'upsertBalance': return json_(upsertBalance_(body));
       case 'addRule': return json_(addRule_(body));
       default: return json_({ ok: false, error: 'unknown action' });
     }
@@ -736,7 +711,8 @@ function getData_(months) {
     categories: { expense: EXPENSE_CATS, income: INCOME_CATS, transfer: TRANSFER_CATS },
     balanceKinds: BALANCE_KINDS,
     transactions: tx,
-    balances: balances
+    balances: balances,
+    holdings: getHoldings_()
   };
 }
 
